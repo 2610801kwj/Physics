@@ -4,3 +4,7 @@ node_modules/
 .env*
 .DS_Store
 *.log
+
+# Explicitly tracked public data files
+!public/shared-data.json
+!public/accounts.enc.json

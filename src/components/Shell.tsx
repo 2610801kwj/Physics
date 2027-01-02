@@ -4,7 +4,7 @@ import {
   Send, Settings, Sun, Trophy, Users,
 } from "lucide-react";
 import Link from "next/link";
-import { usePathname, useSearchParams } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { createContext, useContext, useEffect, useState } from "react";
 import { api, formatDateTime, getGen, getToken, setGen, setToken } from "@/lib/api";
 import type { User } from "@shared/schema";
@@ -52,7 +52,7 @@ export default function Shell({ children }: { children: React.ReactNode }) {
   const [config, setConfig] = useState<Config | null>(null);
   const [members, setMembers] = useState<Session["members"]>([]);
   const [error, setError] = useState("");
-  const setup = useSearchParams().has("setup");
+  const setup = false; // 계정은 Physics-PRIVATE에서만 발급
 
   useEffect(() => {
     try { applyTheme(localStorage.getItem("pc.theme") || "light"); } catch {}

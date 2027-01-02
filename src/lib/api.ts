@@ -1,10 +1,11 @@
 "use client";
 import { useCallback, useEffect, useState } from "react";
 import type { Assignment, FileRef, GroupSet, Item, Member, Notice, User } from "@shared/schema";
+import { authenticatePrivateAccount, toPublicUser } from "@/lib/auth";
 
 /** GitHub Pages 전용 로컬 모드. 데이터는 현재 브라우저의 localStorage에만 저장됩니다. */
 const DB_KEY = "pc.local.database.v1";
-const TOKEN_KEY = "pc.local.session.v1";
+const TOKEN_KEY = "pc.local.session.v2";
 const GEN_KEY = "pc.gen";
 type LocalMember = Member & { salt: string; passwordHash: string; pwVersion: number };
 type DB = {
@@ -18,17 +19,13 @@ type DB = {
   prefs: Record<string, string>;
 };
 const emptyDB = (): DB => ({ members: [], collections: {}, groups: [], assignments: [], submissions: {}, notifications: [], files: {}, prefs: {} });
-
 type SharedData = { version?: number; updatedAt?: string; collections?: Record<string, Item[]> };
 let sharedDataPromise: Promise<SharedData> | null = null;
 async function loadSharedData(): Promise<SharedData> {
   if (!sharedDataPromise) {
     const basePath = process.env.NEXT_PUBLIC_BASE_PATH || "";
     sharedDataPromise = fetch(`${basePath}/shared-data.json`, { cache: "no-store" })
-      .then(async (response) => {
-        if (!response.ok) return {};
-        return await response.json() as SharedData;
-      })
+      .then(async (response) => response.ok ? await response.json() as SharedData : {})
       .catch(() => ({}));
   }
   return sharedDataPromise;
@@ -63,30 +60,36 @@ async function localRequest(path: string, method = "GET", data?: unknown): Promi
   const route = path.split("?")[0].replace(/^\/+|\/+$/g, ""); const seg = route.split("/");
   const db = readDB();
   const shared = await loadSharedData();
-  // 공유 데이터가 있는 컬렉션은 Private 저장소에서 배포된 버전을 기준으로 읽습니다.
-  // 계정·비밀번호·연락처·제출 정보는 공유 파일에 포함하지 않습니다.
+  // Public에 배포된 공유 컬렉션만 읽습니다. 계정·비밀번호·연락처·제출물은 포함하지 않습니다.
   if (shared.collections) db.collections = { ...db.collections, ...shared.collections };
   const verb = method.toUpperCase();
   if (route === "setup" && verb === "POST") {
-    if (db.members.length) throw new Error("초기 관리자 계정이 이미 만들어졌습니다.");
-    const v = data as Record<string,string>; const username = String(v.username || "").trim().toLowerCase();
-    if (!/^[a-z0-9._-]{3,30}$/.test(username)) throw new Error("아이디는 영문 소문자·숫자 3~30자여야 합니다.");
-    if (String(v.password || "").length < 10) throw new Error("비밀번호는 10자 이상으로 설정해 주세요.");
-    const salt = id(); const member: LocalMember = { id:id(), username, name:String(v.name || "관리자"), role:"ADMIN", generation:currentGen(), grade:"", classNo:"", number:"", contact:"", position:"", history:"", memo:"", active:true, mustChangePassword:false, salt, passwordHash:await passwordHash(v.password,salt), pwVersion:1 };
-    db.members.push(member); writeDB(db); return { username, password:"설정한 비밀번호" };
+    throw new Error("관리자 계정은 Physics-PRIVATE에서 생성한 뒤 인증 데이터 동기화로 등록해야 합니다.");
   }
   if (route === "login" && verb === "POST") {
-    const v = data as Record<string,string>; const m = db.members.find((x) => x.username === String(v.username || "").toLowerCase() && x.active);
-    if (!m || await passwordHash(String(v.password || ""),m.salt) !== m.passwordHash) throw new Error("아이디 또는 비밀번호가 올바르지 않습니다.");
-    setToken(m.id); return { token:m.id, user:publicUser(m) };
+    const v = data as Record<string,string>;
+    const account = await authenticatePrivateAccount(String(v.username || ""), String(v.password || ""));
+    const m: LocalMember = {
+      id: account.id, username: account.username, name: account.name, role: account.role,
+      generation: account.generation, grade: account.grade || "", classNo: account.classNo || "",
+      number: account.number || "", contact: account.contact || "", position: account.position || "",
+      history: account.history || "", memo: account.memo || "", active: account.active,
+      mustChangePassword: false, salt: "", passwordHash: "", pwVersion: 1,
+    };
+    // 이전 localStorage 전용 로그인 계정은 더 이상 인증에 사용하지 않습니다.
+    // 기존 공지·기록 등 로컬 운영 데이터는 유지하고, 구형 계정 캐시만 정리합니다.
+    db.members = db.members.filter(x => !x.salt || !x.passwordHash);
+    const existing = db.members.findIndex(x => x.id === m.id);
+    if (existing >= 0) db.members[existing] = m; else db.members.push(m);
+    writeDB(db);
+    setToken(m.id);
+    return { token: m.id, user: toPublicUser(account) };
   }
   if (route === "logout") { setToken(null); return { ok:true }; }
   if (route === "me") return publicUser(activeUser(db));
   const me = activeUser(db); const isAdmin = me.role === "ADMIN";
   if (route === "password" && verb === "POST") {
-    const v = data as Record<string,string>; if (await passwordHash(v.current,me.salt) !== me.passwordHash) throw new Error("현재 비밀번호가 올바르지 않습니다.");
-    if ((v.next || "").length < 10) throw new Error("새 비밀번호는 10자 이상이어야 합니다.");
-    const salt=id(); Object.assign(me,{salt,passwordHash:await passwordHash(v.next,salt),mustChangePassword:false,pwVersion:me.pwVersion+1}); writeDB(db); return {token:me.id,user:publicUser(me)};
+    throw new Error("비밀번호 변경은 Physics-PRIVATE에서 계정을 다시 발급해야 합니다. 관리자에게 재설정을 요청하세요.");
   }
   if (route === "config") return { generation:Number(getGen() || currentGen()), currentGeneration:currentGen(), generations:[...new Set(db.members.map(m=>m.generation).concat(currentGen()))].sort((a,b)=>b-a), maxFileMb:2, extensions:["pdf","doc","docx","xls","xlsx","ppt","pptx","jpg","jpeg","png","gif","webp","txt","zip"] };
   if (route === "directory") return db.members.filter(m=>m.generation===Number(getGen()||currentGen())).map(({id,name,active})=>({id,name,active}));
@@ -96,14 +99,18 @@ async function localRequest(path: string, method = "GET", data?: unknown): Promi
     adminOnly(me);
     if (verb === "GET") return db.members.map(({salt,passwordHash: _p,...m})=>m);
     if (verb === "POST" && !seg[1]) {
-      const rows = Array.isArray((data as {members?:unknown[]})?.members) ? (data as {members:Record<string,unknown>[]}).members : [data as Record<string,unknown>];
-      const creds=[];
-      for (const v of rows) { const username=String(v.username||`${v.generation||currentGen()}${v.grade||""}${v.classNo||""}${v.number||""}`).toLowerCase(); if (db.members.some(m=>m.username===username)) throw new Error(`이미 있는 아이디입니다: ${username}`); const password=crypto.randomUUID().replace(/-/g,"").slice(0,12); const salt=id(); const m:LocalMember={id:id(),username,name:String(v.name||"부원"),role:v.role==="ADMIN"?"ADMIN":"MEMBER",generation:Number(v.generation||currentGen()),grade:String(v.grade||""),classNo:String(v.classNo||""),number:String(v.number||""),contact:String(v.contact||""),position:String(v.position||""),history:String(v.history||""),memo:String(v.memo||""),active:true,mustChangePassword:true,salt,passwordHash:await passwordHash(password,salt),pwVersion:1}; db.members.push(m); creds.push({name:m.name,username,password}); }
-      writeDB(db); return creds;
+      throw new Error("새 회원 계정은 Physics-PRIVATE의 scripts/add_account.py로 발급해야 합니다.");
     }
-    const target=db.members.find(m=>m.id===seg[1]); if(!target) throw new Error("부원을 찾을 수 없습니다.");
-    if (seg[2]==="reset" && verb==="POST") { const password=crypto.randomUUID().replace(/-/g,"").slice(0,12); const salt=id(); Object.assign(target,{salt,passwordHash:await passwordHash(password,salt),mustChangePassword:true,pwVersion:target.pwVersion+1}); writeDB(db); return [{name:target.name,username:target.username,password}]; }
-    if (verb==="PUT") { Object.assign(target,data,{active:(data as {active?:boolean}).active??target.active}); writeDB(db); return {ok:true}; }
+    const target = db.members.find(m => m.id === seg[1]);
+    if (!target) throw new Error("부원을 찾을 수 없습니다.");
+    if (seg[2] === "reset" && verb === "POST") {
+      throw new Error("비밀번호 재설정은 Physics-PRIVATE에서 계정을 다시 발급해야 합니다.");
+    }
+    if (verb === "PUT") {
+      Object.assign(target, data, { active: (data as {active?:boolean}).active ?? target.active });
+      writeDB(db);
+      return { ok: true };
+    }
   }
   if (seg[0] === "records") {
     const name=seg[1]; const list=db.collections[name]||[]; const itemId=seg[2];
@@ -136,12 +143,8 @@ export function exportSharedData() {
     collections[name] = items.map((item) => ({ ...item, files: [] }));
   }
   const payload = { version: 1, updatedAt: now(), collections };
-  saveBlob(
-    new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
-    "shared-data.json"
-  );
+  saveBlob(new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }), "shared-data.json");
 }
-
 export async function exportLocalBackup(passphrase: string) {
   if (passphrase.length < 12) throw new Error("백업 암호는 12자 이상이어야 합니다.");
   const salt=crypto.getRandomValues(new Uint8Array(16)); const iv=crypto.getRandomValues(new Uint8Array(12));
